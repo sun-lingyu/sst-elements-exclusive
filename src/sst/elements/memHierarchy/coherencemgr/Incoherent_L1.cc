@@ -16,6 +16,7 @@
 #include <sst_config.h>
 #include <vector>
 #include "coherencemgr/Incoherent_L1.h"
+#include "../exclusive.h"
 
 using namespace SST;
 using namespace SST::MemHierarchy;
@@ -48,6 +49,20 @@ IncoherentL1::IncoherentL1(ComponentId_t id, Params& params, Params& owner_param
 
     cache_array_ = new CacheArray<L1CacheLine>(debug_, lines, assoc, line_size_, rmgr, ht);
     cache_array_->setBanked(params.find<uint64_t>("banks", 0));
+
+    // A synchronous functional access must see dirty data retained here.
+    // Do not touch replacement state or expose unfilled transient lines.
+    functional_cpu_ = params.find<bool>("functional_cpu", false);
+    if (functional_cpu_) {
+        auto& d = ExclusiveCPU::domain();
+        if (prefetch || d.resident)
+            throw std::runtime_error("Expected one CPU endpoint without prefetch");
+        d.resident = [this](uint64_t addr) -> ExclusiveCPU::Bytes* {
+            auto* line = cache_array_->lookup(addr, false);
+            if (!line || (line->getState() != E && line->getState() != M)) return nullptr;
+            return line->getData();
+        };
+    }
 
     llsc_block_cycles_ = params.find<Cycle_t>("llsc_block_cycles", 0);
 
@@ -1024,6 +1039,11 @@ void IncoherentL1::sendWriteback(Command cmd, L1CacheLine* line, bool dirty) {
     if (dirty || writeback_clean_blocks_) {
         writeback->setPayload(*line->getData());
         writeback->setDirty(dirty);
+        if (functional_cpu_ && dirty) {
+            auto& d = ExclusiveCPU::domain();
+            if (!d.writebacks.emplace(line->getAddr(), &writeback->getPayload()).second)
+                throw std::runtime_error("Overlapping dirty endpoint writebacks");
+        }
 
         if (mem_h_is_debug_addr(line->getAddr())) {
             printDataValue(line->getAddr(), line->getData(), false);

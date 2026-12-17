@@ -13,6 +13,7 @@ class Probe : public SST::Component {
     Mem *memory;
     Domain *domain;
     static constexpr Address A = 4096, B = 4352;
+    bool endpoint;
     unsigned stage = 0;
     std::unordered_set<uint64_t> ids;
 
@@ -36,6 +37,25 @@ class Probe : public SST::Component {
         auto *r = dynamic_cast<Mem::ReadResp *>(event);
         auto *w = dynamic_cast<Mem::WriteResp *>(event);
         auto &d = *domain;
+        if (endpoint) {
+            Bytes payload(64);
+            if (stage++ == 0) {
+                check(w && d.resident(A));
+                d.functional(A, payload.data(), payload.size(), false);
+                check(payload == Bytes(64, 9));
+                uint8_t change = 42;
+                d.functional(A + 7, &change, 1, true);
+                send(new Mem::Read(A, 64));
+            } else {
+                payload.assign(64, 9);
+                payload[7] = 42;
+                check(r && r->data == payload && !r->getFlag(DirtyResponse));
+                check(d.resident(A) && *d.resident(A) == payload && ids.empty());
+                std::cout << "PASS functional endpoint" << std::endl;
+                primaryComponentOKToEndSim();
+            }
+            return;
+        }
         switch (stage++) {
         case 0:
             check(w && !d.resident(A));
@@ -99,7 +119,9 @@ class Probe : public SST::Component {
     SST_ELI_REGISTER_COMPONENT(Probe, "victimtest", "Probe", SST_ELI_ELEMENT_VERSION(1, 0, 0),
                                "Exercise exclusive line handoff", COMPONENT_CATEGORY_PROCESSOR)
     SST_ELI_DOCUMENT_SUBCOMPONENT_SLOTS({"memory", "Memory", "SST::Interfaces::StandardMem"})
-    Probe(SST::ComponentId_t id, SST::Params &) : Component(id) {
+    SST_ELI_DOCUMENT_PARAMS({"endpoint", "Test the ordinary endpoint cache", "false"})
+    Probe(SST::ComponentId_t id, SST::Params &params) : Component(id) {
+        endpoint = params.find<bool>("endpoint", false);
         memory = loadUserSubComponent<Mem>("memory", SST::ComponentInfo::SHARE_NONE,
                                            getTimeConverter("1ps"),
                                            new Mem::Handler<Probe, &Probe::reply>(this));
@@ -112,7 +134,10 @@ class Probe : public SST::Component {
     }
     void setup() override {
         memory->setup();
-        write(A, 1, 0);
+        if (endpoint)
+            send(new Mem::Write(A, 64, Bytes(64, 9), false));
+        else
+            write(A, 1, 0);
     }
     void finish() override {
         memory->finish();

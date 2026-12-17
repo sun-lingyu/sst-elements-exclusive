@@ -188,6 +188,7 @@ private:
     /* Debug output */
     void printLine(Addr addr);
 
+    bool functional_cpu_ = false;
     CacheArray<L1CacheLine>* cache_array_ = nullptr;
 
     Cycle_t llsc_block_cycles_;

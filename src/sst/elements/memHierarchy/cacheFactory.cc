@@ -149,6 +149,11 @@ void Cache::createCoherenceManager(Params &params) {
     std::string mesi = (protocol == CoherenceProtocol::MESI) ? "true" : "false";
     Params coherenceParams;
     if (exclusive) coherenceParams.insert("exclusive_cpu","1");
+    if (params.find<bool>("functional_cpu", false)) {
+        if (!L1 || protocol != CoherenceProtocol::NONE || params.find<unsigned>("cache_line_size",64) != 64)
+            out_->fatal(CALL_INFO, -1, "functional_cpu requires a noncoherent endpoint with 64-byte lines.");
+        coherenceParams.insert("functional_cpu", "1");
+    }
     coherenceParams.insert("debug_level", params.find<std::string>("debug_level", "1"));
     coherenceParams.insert("debug", params.find<std::string>("debug", "0"));
     coherenceParams.insert("access_latency_cycles", std::to_string(accessLatency));

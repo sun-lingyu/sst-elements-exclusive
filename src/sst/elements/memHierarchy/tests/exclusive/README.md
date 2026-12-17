@@ -23,3 +23,7 @@ Use `memHierarchy.standardInterface`, `cache_type=exclusive`, `L1=0`, `coherence
 - The optional synchronous access hooks reference the actual cache array, in-flight lines and memory backing. The upper component must also reconcile its queued packets. The tracking tables rely on in-process event identity and a single CPU domain.
 
 Use the standard cache controller, cache array, replacement policy, MSHRs and native statistics. The extra domain counters describe the ownership transitions. The fork also forwards the configured set hash to the controller independently of the exclusive option.
+
+## Functional endpoint control
+
+The second probe uses ordinary StandardMem reads and writes with a noncoherent L1 endpoint. The optional `functional_cpu` cache parameter exposes the existing 64-byte cache array and outstanding dirty writebacks to the same single-domain functional access hooks. Enable `exclusive_cpu` on the backed controller for those hooks. The endpoint preserves a hit locally. The probe verifies that a synchronous read sees a dirty line, a one-byte functional update survives a timed read, and the cache retains the result. The option defaults to false.

@@ -1,12 +1,17 @@
+import os
 import sst
 
+endpoint = os.environ.get("TEST_CPU_ENDPOINT") == "1"
+
 cpu = sst.Component("probe", "victimtest.Probe")
+cpu.addParam("endpoint", endpoint)
 port = cpu.setSubComponent("memory", "memHierarchy.standardInterface")
 cache = sst.Component("victims", "memHierarchy.Cache")
 cache.addParams(
     dict(
-        cache_type="exclusive",
-        L1=0,
+        cache_type="inclusive" if endpoint else "exclusive",
+        L1=int(endpoint),
+        functional_cpu=endpoint,
         coherence_protocol="none",
         cache_frequency="1GHz",
         access_latency_cycles=3,
