@@ -13,6 +13,7 @@
 // information, see the LICENSE file in the top level directory of the
 // distribution.
 
+#include "exclusive.h"
 #include <sst/core/sst_config.h>
 #include <sst/core/params.h>
 
@@ -351,6 +352,16 @@ MemController::MemController(ComponentId_t id, Params &params) : Component(id), 
     }
 
 
+    if (params.find<bool>("exclusive_cpu", false)) {
+        auto& d = ExclusiveCPU::domain();
+        if (d.backing || !backing_) throw std::runtime_error("Expected one backed memory controller");
+        d.backing = [this](uint64_t addr, uint8_t* data, size_t size, bool write) {
+            for (size_t i = 0; i < size; ++i) {
+                if (write) backing_->set(addr+i, data[i]);
+                else data[i] = backing_->get(addr+i);
+            }
+        };
+    }
     /* Custom command handler */
     using std::placeholders::_3;
     customCommandHandler_ = loadUserSubComponent<CustomCmdMemHandler>("customCmdHandler", ComponentInfo::SHARE_NONE,
@@ -569,6 +580,8 @@ void MemController::handleMemResponse( Event::id_type id, uint32_t flags ) {
     /* Write data. Here instead of receive to try to match backing access order to backend execute order */
     if (backing_ && (ev->getCmd() == Command::PutM || (ev->getCmd() == Command::Write)))
         writeData(ev);
+    if (ev->getCmd() == Command::PutM && ExclusiveCPU::domain().backing)
+        ExclusiveCPU::domain().writebacks.erase(ev->getBaseAddr());
 
     if (ev->queryFlag(MemEvent::F_NORESPONSE)) {
         delete ev;

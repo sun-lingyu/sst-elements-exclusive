@@ -399,6 +399,7 @@ EXTRA_DIST = \
 
 sstdir = $(includedir)/sst/elements/memHierarchy
 nobase_sst_HEADERS = \
+	exclusive.h \
 	memEventBase.h \
 	memEvent.h \
 	memNICBase.h \

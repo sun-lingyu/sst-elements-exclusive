@@ -14,6 +14,7 @@
 // distribution.
 
 
+#include "../exclusive.h"
 #include <sst_config.h>
 #include <vector>
 #include "coherencemgr/Incoherent.h"
@@ -38,6 +39,16 @@ Incoherent::Incoherent(SST::ComponentId_t id, Params& params, Params& owner_para
 {
     params.insert(owner_params);
 
+    exclusive_ = params.find<bool>("exclusive_cpu", false);
+    if (exclusive_) {
+        auto& d = ExclusiveCPU::domain();
+        if (prefetch || d.resident) throw std::runtime_error("Expected one exclusive CPU cache without prefetch");
+        d.resident = [this](uint64_t a) -> ExclusiveCPU::Bytes* {
+            auto* l = cache_array_->lookup(a, false);
+            return (l && l->getState() != I) ? l->getData() : nullptr;
+        };
+        stat_event_sent_[(int)Command::AckPut] = registerStatistic<uint64_t>("eventSent_AckPut");
+    }
     // Cache Array
     uint64_t lines = params.find<uint64_t>("lines");
     uint64_t assoc = params.find<uint64_t>("associativity");
@@ -155,6 +166,18 @@ Incoherent::Incoherent(SST::ComponentId_t id, Params& params, Params& owner_para
 bool Incoherent::handleGetS(MemEvent * event, bool in_mshr) {
     Addr addr = event->getBaseAddr();
     PrivateCacheLine * line = cache_array_->lookup(addr, true);
+    if (exclusive_) {
+        auto& d = ExclusiveCPU::domain();
+        if (event->getSize() != 64 || addr != event->getAddr())
+            throw std::runtime_error("Expected full-line demand read");
+        // A dirty victim may be in transit to the controller. A retry
+        // must not read old backing bytes while its write is outstanding.
+        if (d.writebacks.count(addr)) {
+            ++d.races;
+            sendNACK(event);
+            return true;
+        }
+    }
     bool local_prefetch = event->isPrefetch() && (event->getRqstr() == cachename_);
     State state = line ? line->getState() : I;
     uint64_t send_time = 0;
@@ -178,6 +201,13 @@ bool Incoherent::handleGetS(MemEvent * event, bool in_mshr) {
                     stat_miss_[0][(int)in_mshr]->addData(1);
                 }
                 recordLatencyType(event->getID(), LatType::MISS);
+                if (exclusive_) {
+                    auto& d = ExclusiveCPU::domain();
+                    ++d.misses;
+                    d.upper.insert(addr);
+                    d.check(addr);
+                    d.observe(addr, ExclusiveCPU::Action::Miss);
+                }
                 send_time = forwardMessage(event, event->getSize(), 0, nullptr);
                 mshr_->setInProgress(addr);
                 if (local_prefetch) { // Only case where we allocate a line
@@ -204,8 +234,19 @@ bool Incoherent::handleGetS(MemEvent * event, bool in_mshr) {
             recordPrefetchResult(line, stat_prefetch_hit_);
             recordLatencyType(event->getID(), LatType::HIT);
 
+            if (exclusive_) event->setDirty(state == M);
             send_time = sendResponseUp(event, line->getData(), in_mshr, line->getTimestamp());
-            line->setTimestamp(send_time);
+            if (exclusive_) {
+                auto& d = ExclusiveCPU::domain();
+                ++d.promotions;
+                if (state == M) {
+                    ++d.dirtyPromotions;
+                    d.observe(addr, ExclusiveCPU::Action::DirtyPromotion);
+                }
+                cache_array_->deallocate(line);
+                d.upper.insert(addr);
+                d.check(addr);
+            } else line->setTimestamp(send_time);
             if (mem_h_is_debug_event(event))
                 event_debuginfo_.reason = "hit";
             cleanUpAfterRequest(event, in_mshr);
@@ -425,14 +466,14 @@ bool Incoherent::handlePutE(MemEvent * event, bool in_mshr) {
             if (status == MemEventStatus::OK) {
                 line->setData(event->getPayload(), 0);
                 line->setState(E);
-                if (send_writeback_ack_)
+                if (exclusive_ || send_writeback_ack_)
                     sendWritebackAck(event);
                 cleanUpAfterRequest(event, in_mshr);
             }
             break;
         case E:
         case M:
-            if (send_writeback_ack_)
+            if (exclusive_ || send_writeback_ack_)
                 sendWritebackAck(event);
             cleanUpAfterRequest(event, in_mshr);
             break;
@@ -468,7 +509,7 @@ bool Incoherent::handlePutM(MemEvent * event, bool in_mshr) {
             if (status == MemEventStatus::OK) {
                 line->setData(event->getPayload(), 0);
                 line->setState(M);
-                if (send_writeback_ack_)
+                if (exclusive_ || send_writeback_ack_)
                     sendWritebackAck(event);
                 cleanUpAfterRequest(event, in_mshr);
             }
@@ -477,7 +518,7 @@ bool Incoherent::handlePutM(MemEvent * event, bool in_mshr) {
             line->setState(M);
         case M:
             line->setData(event->getPayload(), 0);
-            if (send_writeback_ack_)
+            if (exclusive_ || send_writeback_ack_)
                 sendWritebackAck(event);
             cleanUpAfterRequest(event, in_mshr);
             break;
@@ -707,6 +748,7 @@ bool Incoherent::handleEviction(Addr addr, PrivateCacheLine* &line, dbgin &debug
         debug_info.addr = line->getAddr();
     }
 
+    if (exclusive_ && (state == E || state == M)) ++ExclusiveCPU::domain().victims;
     stat_evict_[state]->addData(1);
 
     switch (state) {
@@ -814,6 +856,8 @@ void Incoherent::doEvict(MemEvent * event, PrivateCacheLine * line) {
 
 SimTime_t Incoherent::sendResponseUp(MemEvent * event, vector<uint8_t> * data, bool in_mshr, SimTime_t time, Command cmd, bool success) {
     MemEvent * responseEvent = event->makeResponse();
+    if (exclusive_ && event->getCmd() == Command::GetS)
+        responseEvent->setDirty(event->getDirty());
     if (cmd != Command::NULLCMD)
         responseEvent->setCmd(cmd);
 
@@ -845,6 +889,13 @@ void Incoherent::sendWriteback(Command cmd, PrivateCacheLine * line, bool dirty)
     if (dirty) {
         writeback->setPayload(*(line->getData()));
         writeback->setDirty(dirty);
+        if (exclusive_) {
+            auto& d = ExclusiveCPU::domain();
+            ++d.spills;
+            if (!d.writebacks.emplace(line->getAddr(), &writeback->getPayload()).second)
+                throw std::runtime_error("Overlapping dirty writebacks");
+            d.observe(line->getAddr(), ExclusiveCPU::Action::Writeback);
+        }
 
         latency = access_latency_;
     }
@@ -880,6 +931,16 @@ void Incoherent::forwardFlush(MemEvent * event, bool evict, std::vector<uint8_t>
 
 
 void Incoherent::sendWritebackAck(MemEvent * event) {
+    if (exclusive_) {
+        auto& d = ExclusiveCPU::domain();
+        auto addr = event->getBaseAddr();
+        if (event->getPayload().size() != 64 || !d.admissions.erase(addr))
+            throw std::runtime_error("Unexpected victim or incomplete data");
+        d.upper.erase(addr);
+        if (event->getCmd() == Command::PutM) ++d.dirty;
+        else ++d.clean;
+        d.check(addr);
+    }
     MemEvent * ack = event->makeResponse();
 
     uint64_t time = timestamp_ + tag_latency_;

@@ -51,6 +51,7 @@ public:
         {"eventSent_GetSX",         "Number of GetSX requests sent", "events", 2},
         {"eventSent_GetSResp",      "Number of GetSResp responses sent", "events", 2},
         {"eventSent_GetXResp",      "Number of GetXResp responses sent", "events", 2},
+        {"eventSent_AckPut", "Acknowledged victims", "events", 2},
         {"eventSent_PutE",          "Number of PutE requests sent", "events", 2},
         {"eventSent_PutM",          "Number of PutM requests sent", "events", 2},
         {"eventSent_NACK",          "Number of NACKs sent", "events", 2},
@@ -201,6 +202,7 @@ private:
 
 /* Data members */
 
+    bool exclusive_ = false;
     CacheArray<PrivateCacheLine>* cache_array_ = nullptr;
 
 /* Statistics */

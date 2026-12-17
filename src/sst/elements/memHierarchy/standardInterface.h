@@ -18,6 +18,7 @@
 #ifndef COMPONENTS_MEMHIERARCHY_STANDARD_CACHEINTERFACE
 #define COMPONENTS_MEMHIERARCHY_STANDARD_CACHEINTERFACE
 
+#include "exclusive.h"
 #include <string>
 #include <utility>
 #include <map>
@@ -66,9 +67,10 @@ class MemEvent;
  *
  *
  */
-class StandardInterface : public Interfaces::StandardMem {
+class StandardInterface : public Interfaces::StandardMem, public ExclusiveCPU::Access {
 
 public:
+    ExclusiveCPU::Domain& exclusiveDomain() override { return ExclusiveCPU::domain(); }
     friend class MemEventConverter;
     friend class UntimedMemEventConverter;
 

@@ -360,6 +360,13 @@ void StandardInterface::receive(SST::Event* ev) {
                 getName().c_str(), me->getVerboseString(debug_level_).c_str());
         }
         StandardMem::Request* origReq = reqit->second.first;
+        // The resend keeps the same event ID and original StandardMem request.
+        if (cmd == Command::NACK) {
+            if (origReq->getFlag(ExclusiveCPU::Cpu)) ++ExclusiveCPU::domain().nacks;
+            handleNACK(me);
+            delete me;
+            return;
+        }
         Command origCmd = reqit->second.second;
         if (origCmd == Command::GetS || origCmd == Command::GetSX)
             cmd = Command::GetSResp;
@@ -383,10 +390,11 @@ void StandardInterface::receive(SST::Event* ev) {
             case Command::CustomResp:
                 deliverReq = convertResponseCustomResp(origReq, me);
                 break;
-            case Command::NACK:
-                handleNACK(me);
-                delete me;
-                return;
+            case Command::AckPut:
+                if (origCmd != Command::PutE && origCmd != Command::PutM)
+                    output_.fatal(CALL_INFO, -1, "Unexpected writeback acknowledgement");
+                deliverReq = convertResponseWriteResp(origReq, me);
+                break;
             default:
                 output_.fatal(CALL_INFO, -1, "%s, Error: Received response with unhandled command type '%s'. Event: %s\n",
                     getName().c_str(), CommandString[(int)cmd], me->getVerboseString(debug_level_).c_str());
@@ -518,6 +526,27 @@ SST::Event* StandardInterface::MemEventConverter::convert(StandardMem::Write* re
     Addr base_addr = (iface->line_size_ == 0 || noncacheable) ? req->pAddr : req->pAddr & iface->base_addr_mask_;
     MemEvent* write = new MemEvent(iface->getName(), req->pAddr, base_addr, Command::Write, req->data);
 
+    if (req->getFlag(ExclusiveCPU::Cpu)) {
+        // Every victim consumes a bridge credit until AckPut, even if the CPU
+        // itself does not expect a response. Never synthesize a posted ack.
+        if (req->posted || req->data.size() != req->size)
+            throw std::runtime_error("Exclusive writes require completion and real bytes");
+        if (req->getFlag(ExclusiveCPU::Eviction) && !req->getFlag(ExclusiveCPU::CachedAbove) && !noncacheable) {
+            if (req->size != 64 || req->pAddr % 64)
+                throw std::runtime_error("Exclusive admission requires an aligned line");
+            bool dirty = req->getFlag(ExclusiveCPU::Dirty);
+            write->setCmd(dirty ? Command::PutM : Command::PutE);
+            write->setDirty(dirty);
+            if (!ExclusiveCPU::domain().admissions.emplace(base_addr, &write->getPayload()).second)
+                throw std::runtime_error("Victims must be serialized by line");
+        } else {
+            auto& d = ExclusiveCPU::domain();
+            if (d.resident(req->pAddr & ~uint64_t(63)))
+                throw std::runtime_error("Bypass aliases a resident victim. Flush before changing cacheability.");
+            noncacheable = true;
+            ++d.bypass;
+        }
+    }
     write->setRqstr(iface->getName());
     write->setThreadID(req->tid);
     write->setDst(iface->link_->getTargetDestination(base_addr));
@@ -934,6 +963,8 @@ SST::Event* StandardInterface::UntimedMemEventConverter::convert(StandardMem::In
 StandardMem::Request* StandardInterface::convertResponseGetSResp(StandardMem::Request* req, MemEventBase* meb) {
     MemEvent* me = static_cast<MemEvent*>(meb);
     StandardMem::ReadResp* resp = static_cast<StandardMem::ReadResp*>(req->makeResponse());
+    if (req->getFlag(ExclusiveCPU::Cpu) && me->getDirty())
+        resp->setFlag(ExclusiveCPU::DirtyResponse);
     if (resp->size == me->getSize()) {
         resp->data = me->getPayload();
     } else { // Need to extract just the relevant bit of the payload

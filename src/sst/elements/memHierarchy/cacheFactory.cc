@@ -121,6 +121,12 @@ void Cache::createCoherenceManager(Params &params) {
     // Type
     std::string itype = params.find<std::string>("cache_type", "inclusive");
     to_lower(itype);
+    bool exclusive = itype == "exclusive";
+    if (exclusive) {
+        if (L1 || protocol != CoherenceProtocol::NONE || params.find<unsigned>("cache_line_size",64) != 64)
+            out_->fatal(CALL_INFO, -1, "exclusive requires L1=0, protocol none and 64-byte lines.");
+        itype = "noninclusive";
+    }
     if (itype != "inclusive" && itype != "noninclusive" && itype != "noninclusive_with_directory")
         out_->fatal(CALL_INFO, -1, "%s, Invalid param: cache_type - valid options are 'inclusive' or 'noninclusive' or 'noninclusive_with_directory'. You specified '%s'.\n", getName().c_str(), itype.c_str());
 
@@ -142,6 +148,7 @@ void Cache::createCoherenceManager(Params &params) {
     std::string inclusive = (itype == "inclusive") ? "true" : "false";
     std::string mesi = (protocol == CoherenceProtocol::MESI) ? "true" : "false";
     Params coherenceParams;
+    if (exclusive) coherenceParams.insert("exclusive_cpu","1");
     coherenceParams.insert("debug_level", params.find<std::string>("debug_level", "1"));
     coherenceParams.insert("debug", params.find<std::string>("debug", "0"));
     coherenceParams.insert("access_latency_cycles", std::to_string(accessLatency));
@@ -158,6 +165,7 @@ void Cache::createCoherenceManager(Params &params) {
     coherenceParams.insert("banks", params.find<std::string>("banks", "0"));
     coherenceParams.insert("associativity", params.find<std::string>("associativity", "-1"));
     coherenceParams.insert("lines", params.find<std::string>("lines", "0"));
+    coherenceParams.insert("hash_function", params.find<std::string>("hash_function", "0"));
     coherenceParams.insert("replacement_policy", params.find<std::string>("replacement_policy", "lru"));
     coherenceParams.insert("dlines", params.find<std::string>("noninclusive_directory_entries", "0"));
     coherenceParams.insert("dassoc", params.find<std::string>("noninclusive_directory_associativity", "0"));
