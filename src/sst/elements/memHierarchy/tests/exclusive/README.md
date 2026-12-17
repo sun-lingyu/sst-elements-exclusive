@@ -1,0 +1,25 @@
+# Single-domain exclusive cache probe
+
+This extension targets SST Core and Elements 16.0.0. The CPU manages coherence within one upper domain. Use one process, one thread, one cache and one contiguous, zero-based, backed memory controller. The CPU serializes accesses to the same 64-byte line. The protocol does not support checkpoint restore, prefetching, cacheable partial lines or concurrent device coherence.
+
+## Build and test
+
+Build memHierarchy from this checkout with the matching SST Core prefix, then put its library in `$SST_ROOT/lib/sst-elements-library` or on `SST_LIB_PATH`. Run from this directory.
+
+```bash
+export SST_ROOT=/path/to/sst
+./run.sh
+```
+
+The test uses a tiny direct-mapped cache and two MSHRs. It checks ordinary writes, clean and dirty promotions, shared-copy bypass, dirty replacement, read-after-writeback and independent outstanding requests. The retry counters include both the writeback hazard and MSHR pressure. Failure to drain triggers a timeout.
+
+## Contract
+
+Use `memHierarchy.standardInterface`, `cache_type=exclusive`, `L1=0`, `coherence_protocol=none` and a controller with `exclusive_cpu=1`. The [extension header](../../exclusive.h) defines user bits above the reserved StandardMem range. SST Core stays unmodified.
+
+- Set `Cpu` on requests. Reads miss without allocation. A hit removes the line after copying its data to the response. `DirtyResponse` transfers writeback responsibility to the requester.
+- Write complete clean or dirty victims using non-posted writes with `Eviction` and optional `Dirty`. The interface maps these to PutE or PutM and converts AckPut to a write response. Hold requester credits until completion, including across NACKs.
+- With `CachedAbove` or without `Eviction`, writes bypass the cache. Keep bypass regions disjoint from resident victims. Mixing cacheability on a live line requires external synchronization. Handle payload-free upper notifications locally.
+- The optional synchronous access hooks reference the actual cache array, in-flight lines and memory backing. The upper component must also reconcile its queued packets. The tracking tables rely on in-process event identity and a single CPU domain.
+
+Use the standard cache controller, cache array, replacement policy, MSHRs and native statistics. The extra domain counters describe the ownership transitions. The fork also forwards the configured set hash to the controller independently of the exclusive option.
