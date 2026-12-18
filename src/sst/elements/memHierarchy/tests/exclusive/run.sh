@@ -10,3 +10,11 @@ TEST_CPU_ENDPOINT=0 timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" | tee "$out/
 grep -q 'PASS Exclusive StandardMem' "$out/results.log"
 TEST_CPU_ENDPOINT=1 timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" | tee "$out/endpoint.log"
 grep -q 'PASS functional endpoint' "$out/endpoint.log"
+TEST_MIXED=1 timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" | tee "$out/mixed.log"
+grep -q 'PASS mixed replacement' "$out/mixed.log"
+if TEST_MIXED=2 timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" >"$out/invalid.log" 2>&1; then
+    echo "An invalid requester crossed the physical split" >&2
+    exit 1
+fi
+grep -q 'requester/window mismatch' "$out/invalid.log"
+echo "PASS mixed window rejection"

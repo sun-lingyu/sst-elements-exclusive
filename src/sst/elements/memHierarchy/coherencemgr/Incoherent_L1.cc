@@ -53,11 +53,26 @@ IncoherentL1::IncoherentL1(ComponentId_t id, Params& params, Params& owner_param
     // A synchronous functional access must see dirty data retained here.
     // Do not touch replacement state or expose unfilled transient lines.
     functional_cpu_ = params.find<bool>("functional_cpu", false);
+    if (params.find<bool>("mixed_endpoint", false)) {
+        split_ = params.find<uint64_t>("mixed_split", 0);
+        victim_ = params.find<unsigned>("victim_requester", 1);
+        endpoint_ = params.find<unsigned>("endpoint_requester", 2);
+        if (!split_ || split_ % line_size_ || !victim_ || !endpoint_ || victim_ == endpoint_ ||
+            victim_ > UINT16_MAX || endpoint_ > UINT16_MAX)
+            throw std::invalid_argument("Expected an aligned mixed_split and distinct nonzero 16-bit requesters");
+        functional_cpu_ = true;
+        displaced_[0] = registerStatistic<uint64_t>("victim_displaced");
+        displaced_[1] = registerStatistic<uint64_t>("endpoint_displaced");
+        rejected_[0] = registerStatistic<uint64_t>("victim_mshr_rejects");
+        rejected_[1] = registerStatistic<uint64_t>("endpoint_mshr_rejects");
+        stat_event_sent_[(int)Command::AckPut] = registerStatistic<uint64_t>("eventSent_AckPut");
+    }
     if (functional_cpu_) {
         auto& d = ExclusiveCPU::domain();
         if (prefetch || d.resident)
             throw std::runtime_error("Expected one CPU endpoint without prefetch");
         d.resident = [this](uint64_t addr) -> ExclusiveCPU::Bytes* {
+            if (split_ && addr >= split_) throw std::runtime_error("Functional access outside victim window");
             auto* line = cache_array_->lookup(addr, false);
             if (!line || (line->getState() != E && line->getState() != M)) return nullptr;
             return line->getData();
@@ -161,7 +176,54 @@ IncoherentL1::IncoherentL1(ComponentId_t id, Params& params, Params& owner_param
  ***********************************************************************************************************/
 
 /* Handle GetS (load/read) requests */
+bool IncoherentL1::victimRequest(MemEvent* event) const {
+    if (!split_) return false;
+    const bool victim = event->stream.requester == victim_;
+    const Addr base = event->getBaseAddr();
+    if ((!victim && event->stream.requester != endpoint_) || victim != (base < split_) ||
+        base % line_size_ || event->getAddr() - base >= line_size_ ||
+        event->getSize() > line_size_ - (event->getAddr() - base))
+        throw std::runtime_error("Mixed cache requester/window mismatch or unsplit access");
+    return victim;
+}
+
+// Store only the last upper copy, including clean payloads. A blocked
+// allocation keeps its original admission and is acknowledged exactly once.
+bool IncoherentL1::handlePutE(MemEvent* event, bool in_mshr) {
+    const Addr addr = event->getBaseAddr();
+    auto& d = ExclusiveCPU::domain();
+    if (!victimRequest(event) || event->getPayload().size() != line_size_ ||
+        !d.admissions.count(addr) || d.resident(addr))
+        throw std::runtime_error("Invalid mixed victim admission");
+    auto status = processCacheMiss(event, nullptr, in_mshr);
+    if (status != MemEventStatus::OK) return status != MemEventStatus::Reject;
+    auto* line = cache_array_->lookup(addr, false);
+    line->setData(event->getPayload(), 0);
+    bool dirty = event->getCmd() == Command::PutM;
+    line->setState(dirty ? M : E);
+    line->setTimestamp(timestamp_ + access_latency_);
+    DataStream::ledger().allocate(line->owner, event->stream);
+    d.admissions.erase(addr);
+    d.upper.erase(addr);
+    if (dirty) ++d.dirty;
+    else ++d.clean;
+    d.check(addr);
+    forwardByDestination(event->makeResponse(), timestamp_ + tag_latency_);
+    cleanUpAfterRequest(event, true);
+    return true;
+}
+
 bool IncoherentL1::handleGetS(MemEvent* event, bool in_mshr){
+    const bool victim = victimRequest(event);
+    if (victim) {
+        if (event->getSize() != line_size_) throw std::runtime_error("Expected full-line read");
+        auto& d = ExclusiveCPU::domain();
+        if (d.writebacks.count(event->getBaseAddr())) {
+            ++d.races;
+            sendNACK(event);
+            return true;
+        }
+    }
     Addr addr = event->getBaseAddr();
     L1CacheLine * line = cache_array_->lookup(addr, true);
     bool local_prefetch = event->isPrefetch() && (event->getRqstr() == cachename_);
@@ -177,7 +239,8 @@ bool IncoherentL1::handleGetS(MemEvent* event, bool in_mshr){
 
     switch (state) {
         case I:
-            status = processCacheMiss(event, line, in_mshr); // Attempt to allocate a line if needed
+            status = victim ? (in_mshr ? MemEventStatus::OK : allocateMSHR(event, false))
+                            : processCacheMiss(event, line, in_mshr);
 
             if (status == MemEventStatus::OK) { // Both MSHR insert & cache line allocation succeeded
                 line = cache_array_->lookup(addr, false);
@@ -190,9 +253,17 @@ bool IncoherentL1::handleGetS(MemEvent* event, bool in_mshr){
                     mshr_->setProfiled(addr);
                 }
                 send_time = forwardMessage(event, line_size_, 0, nullptr);
-                DataStream::ledger().allocate(line->owner, event->stream);
-                line->setState(IM);
-                line->setTimestamp(send_time);
+                if (victim) {
+                    auto& d = ExclusiveCPU::domain();
+                    ++d.misses;
+                    d.upper.insert(addr);
+                    d.check(addr);
+                    d.observe(addr, ExclusiveCPU::Action::Miss);
+                } else {
+                    DataStream::ledger().allocate(line->owner, event->stream);
+                    line->setState(IM);
+                    line->setTimestamp(send_time);
+                }
                 if (mem_h_is_debug_addr(addr))
                     event_debuginfo_.reason = "miss";
                 mshr_->setInProgress(addr);
@@ -222,8 +293,20 @@ bool IncoherentL1::handleGetS(MemEvent* event, bool in_mshr){
                 line->atomicStart(timestamp_ + llsc_block_cycles_, event->getThreadID());
 
             data.assign(line->getData()->begin() + (event->getAddr() - event->getBaseAddr()), line->getData()->begin() + (event->getAddr() - event->getBaseAddr() + event->getSize()));
+            if (victim) event->setDirty(state == M);
             send_time = sendResponseUp(event, &data, in_mshr, line->getTimestamp());
-            line->setTimestamp(send_time-1);
+            if (victim) {
+                auto& d = ExclusiveCPU::domain();
+                ++d.promotions;
+                if (state == M) {
+                    ++d.dirtyPromotions;
+                    d.observe(addr, ExclusiveCPU::Action::DirtyPromotion);
+                }
+                DataStream::ledger().release(line->owner, false);
+                cache_array_->deallocate(line);
+                d.upper.insert(addr);
+                d.check(addr);
+            } else line->setTimestamp(send_time-1);
             cleanUpAfterRequest(event, in_mshr);
             break;
         default:
@@ -252,6 +335,7 @@ bool IncoherentL1::handleWrite(MemEvent* event, bool in_mshr) {
  * GetX may also be a store-conditional or write-unlock
  */
 bool IncoherentL1::handleGetX(MemEvent* event, bool in_mshr) {
+    if (victimRequest(event)) throw std::runtime_error("Invalid exclusive demand command");
     Addr addr = event->getBaseAddr();
     L1CacheLine * line = cache_array_->lookup(addr, true);
     State state = line ? line->getState() : I;
@@ -345,6 +429,7 @@ bool IncoherentL1::handleGetX(MemEvent* event, bool in_mshr) {
 
 
 bool IncoherentL1::handleGetSX(MemEvent* event, bool in_mshr) {
+    if (victimRequest(event)) throw std::runtime_error("Invalid exclusive demand command");
     Addr addr = event->getBaseAddr();
     L1CacheLine * line = cache_array_->lookup(addr, true);
     State state = line ? line->getState() : I;
@@ -422,6 +507,7 @@ bool IncoherentL1::handleGetSX(MemEvent* event, bool in_mshr) {
 
 /* Flush a dirty line from the cache but retain a clean copy */
 bool IncoherentL1::handleFlushLine(MemEvent* event, bool in_mshr) {
+    if (victimRequest(event)) throw std::runtime_error("Invalid exclusive demand command");
     Addr addr = event->getBaseAddr();
     L1CacheLine * line = cache_array_->lookup(addr, false);
     State state = line ? line->getState() : I;
@@ -481,6 +567,7 @@ bool IncoherentL1::handleFlushLine(MemEvent* event, bool in_mshr) {
 
 /* Flush a line from cache & invalidate it */
 bool IncoherentL1::handleFlushLineInv(MemEvent* event, bool in_mshr) {
+    if (victimRequest(event)) throw std::runtime_error("Invalid exclusive demand command");
     Addr addr = event->getBaseAddr();
     L1CacheLine * line = cache_array_->lookup(addr, false);
     State state = line ? line->getState() : I;
@@ -533,6 +620,15 @@ bool IncoherentL1::handleFlushLineInv(MemEvent* event, bool in_mshr) {
 
 
 bool IncoherentL1::handleGetSResp(MemEvent * event, bool in_mshr) {
+    if (split_ && event->getBaseAddr() < split_) {
+        auto* req = static_cast<MemEvent*>(mshr_->getFrontEvent(event->getBaseAddr()));
+        if (!victimRequest(req) || event->getPayload().size() != line_size_)
+            throw std::runtime_error("Invalid exclusive refill");
+        req->setMemFlags(event->getMemFlags());
+        sendResponseUp(req, &event->getPayload(), true, 0);
+        cleanUpAfterResponse(event, in_mshr);
+        return true;
+    }
     Addr addr = event->getBaseAddr();
     L1CacheLine * line = cache_array_->lookup(addr, false);
     State state = line ? line->getState() : I;
@@ -784,8 +880,10 @@ MemEventStatus IncoherentL1::allocateMSHR(MemEvent * event, bool fwdReq, int pos
     }
 
     int insert_pos = mshr_->insertEvent(event->getBaseAddr(), event, pos, fwdReq, false);
-    if (insert_pos == -1)
-        return MemEventStatus::Reject; // MSHR is full
+    if (insert_pos == -1) {
+        if (split_) rejected_[event->getBaseAddr() >= split_]->addData(1);
+        return MemEventStatus::Reject;
+    } // MSHR is full
     else if (insert_pos != 0) {
         if (event->isPrefetch()) outstanding_prefetch_count_++;
         return MemEventStatus::Stall;
@@ -835,6 +933,13 @@ bool IncoherentL1::handleEviction(Addr addr, L1CacheLine*& line) {
         return false;
     }
 
+    if (split_ && (state == E || state == M)) {
+        const bool victim = line->owner.requester == victim_;
+        if (victim != (line->getAddr() < split_) || (!victim && line->owner.requester != endpoint_))
+            throw std::runtime_error("Invalid replacement owner");
+        if (victim) ++ExclusiveCPU::domain().victims;
+        if (victim != (addr < split_)) displaced_[!victim]->addData(1);
+    }
     stat_evict_[state]->addData(1);
 
     switch (state) {
@@ -954,6 +1059,8 @@ uint64_t IncoherentL1::sendResponseUp(MemEvent * event, vector<uint8_t> * data, 
     Command cmd = event->getCmd();
     MemEvent * responseEvent = event->makeResponse();
 
+    if (split_ && cmd == Command::GetS && event->stream.requester == victim_)
+        responseEvent->setDirty(event->getDirty());
     /* Only return the desired word */
     if (data) {
         responseEvent->setPayload(*data);
@@ -1050,10 +1157,14 @@ void IncoherentL1::sendWriteback(Command cmd, L1CacheLine* line, bool dirty) {
     if (dirty || writeback_clean_blocks_) {
         writeback->setPayload(*line->getData());
         writeback->setDirty(dirty);
-        if (functional_cpu_ && dirty) {
+        if (functional_cpu_ && dirty && (!split_ || line->owner.requester == victim_)) {
             auto& d = ExclusiveCPU::domain();
             if (!d.writebacks.emplace(line->getAddr(), &writeback->getPayload()).second)
                 throw std::runtime_error("Overlapping dirty endpoint writebacks");
+            if (split_) {
+                ++d.spills;
+                d.observe(line->getAddr(), ExclusiveCPU::Action::Writeback);
+            }
         }
 
         if (mem_h_is_debug_addr(line->getAddr())) {
@@ -1151,6 +1262,10 @@ std::set<Command> IncoherentL1::getValidReceiveEvents() {
         Command::WriteResp,
         Command::FlushLineResp,
         Command::NACK };
+    if (split_) {
+        cmds.insert(Command::PutE);
+        cmds.insert(Command::PutM);
+    }
     return cmds;
 }
 

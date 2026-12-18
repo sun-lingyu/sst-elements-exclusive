@@ -121,6 +121,13 @@ void Cache::createCoherenceManager(Params &params) {
     // Type
     std::string itype = params.find<std::string>("cache_type", "inclusive");
     to_lower(itype);
+    const bool mixed = itype == "mixed";
+    if (mixed) {
+        if (!L1 || protocol != CoherenceProtocol::NONE || params.find<unsigned>("cache_line_size",64) != 64)
+            out_->fatal(CALL_INFO, -1, "mixed requires L1=1, protocol none and 64-byte lines.");
+        // Use one endpoint controller, cache array, replacement policy and MSHR.
+        itype = "inclusive";
+    }
     bool exclusive = itype == "exclusive";
     if (exclusive) {
         if (L1 || protocol != CoherenceProtocol::NONE || params.find<unsigned>("cache_line_size",64) != 64)
@@ -148,6 +155,11 @@ void Cache::createCoherenceManager(Params &params) {
     std::string inclusive = (itype == "inclusive") ? "true" : "false";
     std::string mesi = (protocol == CoherenceProtocol::MESI) ? "true" : "false";
     Params coherenceParams;
+    if (mixed) {
+        coherenceParams.insert("mixed_endpoint", "1");
+        for (auto key : {"mixed_split", "victim_requester", "endpoint_requester"})
+            if (params.contains(key)) coherenceParams.insert(key, params.find<std::string>(key));
+    }
     if (exclusive) coherenceParams.insert("exclusive_cpu","1");
     if (params.find<bool>("functional_cpu", false)) {
         if (!L1 || protocol != CoherenceProtocol::NONE || params.find<unsigned>("cache_line_size",64) != 64)

@@ -5,6 +5,8 @@ endpoint = os.environ.get("TEST_CPU_ENDPOINT") == "1"
 
 cpu = sst.Component("probe", "victimtest.Probe")
 cpu.addParam("endpoint", endpoint)
+mixed = int(os.environ.get("TEST_MIXED", "0"))
+cpu.addParam("mixed", mixed)
 port = cpu.setSubComponent("memory", "memHierarchy.standardInterface")
 cache = sst.Component("victims", "memHierarchy.Cache")
 cache.addParams(
@@ -22,6 +24,8 @@ cache.addParams(
         mshr_num_entries=2,
     )
 )
+if mixed:
+    cache.addParams(dict(cache_type="mixed", mixed_split=65536, L1=1))
 ram = sst.Component("ram", "memHierarchy.MemController")
 ram.addParams(
     dict(

@@ -48,6 +48,11 @@ public:
         {"GetXMiss_Blocked",        "GetX was blocked in MSHR at arrival and later was a cache miss", "count", 1},
         {"GetSXMiss_Blocked",       "GetSX was blocked in MSHR at arrival and later was a cache miss", "count", 1},
         /* Event sends */
+        {"eventSent_AckPut", "Acknowledged victim admissions", "events", 2},
+        {"victim_displaced", "Exclusive lines evicted by the write-allocate requester", "lines", 1},
+        {"endpoint_displaced", "Write-allocate lines evicted by the exclusive requester", "lines", 1},
+        {"victim_mshr_rejects", "Exclusive insertion attempts blocked by a full MSHR", "attempts", 1},
+        {"endpoint_mshr_rejects", "Write-allocate insertion attempts blocked by a full MSHR", "attempts", 1},
         {"eventSent_GetS",          "Number of GetS requests sent", "events", 2},
         {"eventSent_GetX",          "Number of GetX requests sent", "events", 2},
         {"eventSent_GetSX",         "Number of GetSX requests sent", "events", 2},
@@ -131,6 +136,8 @@ public:
     IncoherentL1() = default;
     ~IncoherentL1() = default;
 
+    bool handlePutE(MemEvent* event, bool in_mshr) override;
+    bool handlePutM(MemEvent* event, bool in_mshr) override { return handlePutE(event, in_mshr); }
     bool handleGetS(MemEvent * event, bool in_mshr) override;
     bool handleGetX(MemEvent * event, bool in_mshr) override;
     bool handleGetSX(MemEvent * event, bool in_mshr) override;
@@ -188,6 +195,12 @@ private:
     /* Debug output */
     void printLine(Addr addr);
 
+    // Nonzero split enables two disjoint address windows in one array.
+    Addr split_ = 0;
+    unsigned victim_ = 0, endpoint_ = 0;
+    bool victimRequest(MemEvent* event) const;
+    Statistic<uint64_t>* displaced_[2] = {};
+    Statistic<uint64_t>* rejected_[2] = {};
     bool functional_cpu_ = false;
     CacheArray<L1CacheLine>* cache_array_ = nullptr;
 
