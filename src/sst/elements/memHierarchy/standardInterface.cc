@@ -267,6 +267,7 @@ StandardMem::Request* StandardInterface::recvUntimedData() {
 /* This could be a request or a response. */
 void StandardInterface::send(StandardMem::Request* req) {
     MemEventBase *me = static_cast<MemEventBase*>(req->convert(converter_));
+    if (auto* meta = dynamic_cast<DataStream::Metadata*>(req); me && meta) me->stream = meta->tag;
     if ( me == nullptr ) {
 #ifdef __SST_DEBUG_OUTPUT__
         debug_.debug(_L5_, "E: %-40" PRIu64 "  %-20s Req:Convert   TLB translation (%s)\n",
@@ -307,6 +308,7 @@ void StandardInterface::handleTLBResponse(uintptr_t request_id, Addr physical_ad
     }
 
     MemEventBase *me = static_cast<MemEventBase*>(req->convert(tlb_converter_));
+    if (auto* meta = dynamic_cast<DataStream::Metadata*>(req); me && meta) me->stream = meta->tag;
     if ( me ) {
 #ifdef __SST_DEBUG_OUTPUT__
         debug_.debug(_L5_, "E: %-40" PRIu64 "  %-20s Req:Convert   EventID: <%" PRIu64", %" PRIu32 "> (%s)\n",
@@ -367,6 +369,10 @@ void StandardInterface::receive(SST::Event* ev) {
             delete me;
             return;
         }
+        if (auto* meta = dynamic_cast<DataStream::Metadata*>(origReq)) {
+            if (me->stream.key() != meta->tag.key())
+                throw std::logic_error("Request and response stream tags differ");
+        }
         Command origCmd = reqit->second.second;
         if (origCmd == Command::GetS || origCmd == Command::GetSX)
             cmd = Command::GetSResp;
@@ -399,6 +405,7 @@ void StandardInterface::receive(SST::Event* ev) {
                 output_.fatal(CALL_INFO, -1, "%s, Error: Received response with unhandled command type '%s'. Event: %s\n",
                     getName().c_str(), CommandString[(int)cmd], me->getVerboseString(debug_level_).c_str());
         };
+        if (auto* meta = dynamic_cast<DataStream::Metadata*>(deliverReq)) meta->tag = me->stream;
         delete me;
         delete origReq;
 

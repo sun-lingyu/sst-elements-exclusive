@@ -438,6 +438,13 @@ void MemController::handleEvent(SST::Event* event) {
 
     // Notify our listeners that we have received an event
     notifyListeners( ev );
+    if (ev->stream.requester) {
+        auto& counts = DataStream::ledger()[ev->stream];
+        if (cmd == Command::GetS || cmd == Command::GetX || cmd == Command::GetSX)
+            counts.read_bytes += ev->getSize();
+        if (cmd == Command::Write || cmd == Command::PutM)
+            counts.write_bytes += ev->getSize();
+    }
 
     switch (cmd) {
         case Command::PutM:
@@ -461,6 +468,8 @@ void MemController::handleEvent(SST::Event* event) {
                 MemEvent* put = nullptr;
                 if ( ev->getPayloadSize() != 0 ) {
                     put = new MemEvent(getName(), ev->getBaseAddr(), ev->getBaseAddr(), Command::PutM, ev->getPayload());
+                    put->stream = ev->flushOwner;
+                    if (put->stream.requester) DataStream::ledger()[put->stream].write_bytes += put->getSize();
                     put->setFlag(MemEvent::F_NORESPONSE);
                     outstandingEvents_.insert(std::make_pair(put->getID(), put));
                     if (mem_h_is_debug_event(put)) {

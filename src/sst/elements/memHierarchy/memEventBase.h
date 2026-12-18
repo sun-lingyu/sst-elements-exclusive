@@ -22,6 +22,7 @@
 
 #include "sst/elements/memHierarchy/util.h"
 #include "sst/elements/memHierarchy/memTypes.h"
+#include "datastream/stream.h"
 
 namespace SST { namespace MemHierarchy {
 
@@ -77,6 +78,7 @@ public:
         tid_ = event->tid_;
         flags_ = event->flags_;
         memFlags_ = event->memFlags_;
+        stream = event->stream;
     }
 
     virtual void copyMetadata(MemEventBase* ev) {
@@ -84,6 +86,7 @@ public:
         tid_ = ev->tid_;
         flags_ = ev->flags_;
         memFlags_ = ev->memFlags_;
+        stream = ev->stream;
     }
 
     /** @return  Unique ID of this MemEvent */
@@ -137,6 +140,8 @@ public:
     /** Sets the entire flag set */
     void setFlags(uint32_t flags) { flags_ = flags; }
 
+    DataStream::StreamTag stream;
+    DataStream::StreamTag flushOwner;
     void setMemFlags(uint32_t flags) { memFlags_ = flags; }
     uint32_t getMemFlags() const { return memFlags_; }
 
@@ -242,6 +247,10 @@ public:
         SST_SER(cmd_);
         SST_SER(flags_);
         SST_SER(memFlags_);
+        SST_SER(stream.requester);
+        SST_SER(stream.stream);
+        SST_SER(flushOwner.requester);
+        SST_SER(flushOwner.stream);
     }
 
     ImplementSerializable(SST::MemHierarchy::MemEventBase);

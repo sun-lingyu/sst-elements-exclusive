@@ -190,6 +190,7 @@ bool IncoherentL1::handleGetS(MemEvent* event, bool in_mshr){
                     mshr_->setProfiled(addr);
                 }
                 send_time = forwardMessage(event, line_size_, 0, nullptr);
+                DataStream::ledger().allocate(line->owner, event->stream);
                 line->setState(IM);
                 line->setTimestamp(send_time);
                 if (mem_h_is_debug_addr(addr))
@@ -283,6 +284,7 @@ bool IncoherentL1::handleGetX(MemEvent* event, bool in_mshr) {
 
                 // Handle
                 send_time = forwardMessage(event, line_size_, 0, nullptr, Command::GetX);
+                DataStream::ledger().allocate(line->owner, event->stream);
                 line->setState(IM);
                 line->setTimestamp(send_time);
                 if (mem_h_is_debug_addr(addr))
@@ -370,6 +372,7 @@ bool IncoherentL1::handleGetSX(MemEvent* event, bool in_mshr) {
                 }
                 // Handle
                 send_time = forwardMessage(event, line_size_, 0, nullptr);
+                DataStream::ledger().allocate(line->owner, event->stream);
                 line->setState(IM);
                 line->setTimestamp(send_time);
                 if (mem_h_is_debug_addr(addr))
@@ -654,6 +657,7 @@ bool IncoherentL1::handleFlushLineResp(MemEvent * event, bool in_mshr) {
         case I:
             break;
         case I_B:
+            DataStream::ledger().release(line->owner, false);
             line->setState(I);
             line->atomicEnd();
             break;
@@ -841,12 +845,14 @@ bool IncoherentL1::handleEviction(Addr addr, L1CacheLine*& line) {
         case E:
             if (mem_h_is_debug_addr(line->getAddr()))
                 printDebugAlloc(false, line->getAddr(), "Drop");
+            DataStream::ledger().release(line->owner, true);
             line->setState(I);
             break;
         case M:
             if (mem_h_is_debug_addr(line->getAddr()))
                 printDebugAlloc(false, line->getAddr(), "Writeback");
             sendWriteback(Command::PutM, line, true);
+            DataStream::ledger().release(line->owner, true);
             cache_array_->deallocate(line);
             line->setState(I);
             break;
@@ -997,6 +1003,9 @@ void IncoherentL1::forwardFlush(MemEvent * event, L1CacheLine * line, bool evict
 
     uint64_t latency = tag_latency_;
     if (evict) {
+        flush->flushOwner = line->owner;
+        if (line->getState() == M && line->owner.requester)
+            ++DataStream::ledger()[line->owner].writebacks;
         flush->setEvict(true);
         // TODO only send payload when needed
         flush->setPayload(*(line->getData()));
@@ -1031,6 +1040,8 @@ void IncoherentL1::forwardFlush(MemEvent * event, L1CacheLine * line, bool evict
  */
 void IncoherentL1::sendWriteback(Command cmd, L1CacheLine* line, bool dirty) {
     MemEvent* writeback = new MemEvent(cachename_, line->getAddr(), line->getAddr(), cmd, getCurrentSimTimeNano());
+    writeback->stream = line->owner;
+    if (dirty && line->owner.requester) ++DataStream::ledger()[line->owner].writebacks;
     writeback->setSize(line_size_);
 
     uint64_t latency = tag_latency_;

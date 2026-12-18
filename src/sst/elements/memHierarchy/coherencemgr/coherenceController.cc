@@ -596,6 +596,11 @@ void CoherenceController::clearRetryBuffer() {
 
 /* Listener callbacks */
 void CoherenceController::notifyListenerOfAccess(MemEvent * event, NotifyAccessType access_type, NotifyResultType result_type) {
+    if (event->stream.requester && !event->isPrefetch()) {
+        auto& s = DataStream::ledger()[event->stream];
+        if (result_type == NotifyResultType::HIT) ++s.hits;
+        if (result_type == NotifyResultType::MISS) ++s.misses;
+    }
     if (event->isPrefetch())
         access_type = NotifyAccessType::PREFETCH;
 

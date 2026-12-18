@@ -21,6 +21,7 @@
 #include <sst/core/output.h>
 
 #include "sst/elements/memHierarchy/memTypes.h"
+#include "datastream/stream.h"
 #include "sst/elements/memHierarchy/util.h"
 #include "sst/elements/memHierarchy/replacementManager.h"
 
@@ -227,6 +228,7 @@ class CacheLine : public SST::Core::Serialization::serializable {
 
         virtual void updateReplacement() = 0;
     public:
+        DataStream::StreamTag owner;
         CacheLine(uint32_t size, unsigned int index) : index_(index) {
             reset();
             data_.resize(size);
@@ -238,6 +240,7 @@ class CacheLine : public SST::Core::Serialization::serializable {
             state_ = I;
             lastSendTimestamp_ = 0;
             wasPrefetch_ = false;
+            owner = {};
         }
 
         // Index
@@ -284,6 +287,8 @@ class CacheLine : public SST::Core::Serialization::serializable {
             SST_SER(addr_);
             SST_SER(state_);
             SST_SER(data_);
+            SST_SER(owner.requester);
+            SST_SER(owner.stream);
             SST_SER(lastSendTimestamp_);
             SST_SER(wasPrefetch_);
         }

@@ -19,6 +19,7 @@
 #define COMPONENTS_MEMHIERARCHY_STANDARD_CACHEINTERFACE
 
 #include "exclusive.h"
+#include "datastream/stream.h"
 #include <string>
 #include <utility>
 #include <map>
@@ -67,9 +68,10 @@ class MemEvent;
  *
  *
  */
-class StandardInterface : public Interfaces::StandardMem, public ExclusiveCPU::Access {
+class StandardInterface : public Interfaces::StandardMem, public ExclusiveCPU::Access, public DataStream::Port {
 
 public:
+    DataStream::Ledger& streams() override { return DataStream::ledger(); }
     ExclusiveCPU::Domain& exclusiveDomain() override { return ExclusiveCPU::domain(); }
     friend class MemEventConverter;
     friend class UntimedMemEventConverter;

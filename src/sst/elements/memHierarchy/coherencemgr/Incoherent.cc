@@ -243,6 +243,7 @@ bool Incoherent::handleGetS(MemEvent * event, bool in_mshr) {
                     ++d.dirtyPromotions;
                     d.observe(addr, ExclusiveCPU::Action::DirtyPromotion);
                 }
+                DataStream::ledger().release(line->owner, false);
                 cache_array_->deallocate(line);
                 d.upper.insert(addr);
                 d.check(addr);
@@ -765,10 +766,12 @@ bool Incoherent::handleEviction(Addr addr, PrivateCacheLine* &line, dbgin &debug
                     printDebugAlloc(false, line->getAddr(), "Writeback");
             } else if (mem_h_is_debug_addr(line->getAddr()))
                 printDebugAlloc(false, line->getAddr(), "Drop");
+            DataStream::ledger().release(line->owner, true);
             line->setState(I);
             break;
         case M:
             sendWriteback(Command::PutM, line, true);
+            DataStream::ledger().release(line->owner, true);
             line->setState(I);
             if (mem_h_is_debug_addr(line->getAddr()))
                 printDebugAlloc(false, line->getAddr(), "Writeback");
@@ -882,6 +885,8 @@ SimTime_t Incoherent::sendResponseUp(MemEvent * event, vector<uint8_t> * data, b
 
 void Incoherent::sendWriteback(Command cmd, PrivateCacheLine * line, bool dirty) {
     MemEvent * writeback = new MemEvent(cachename_, line->getAddr(), line->getAddr(), cmd);
+    writeback->stream = line->owner;
+    if (dirty && line->owner.requester) ++DataStream::ledger()[line->owner].writebacks;
     writeback->setSize(line_size_);
 
     uint64_t latency = tag_latency_;
@@ -936,6 +941,7 @@ void Incoherent::sendWritebackAck(MemEvent * event) {
         auto addr = event->getBaseAddr();
         if (event->getPayload().size() != 64 || !d.admissions.erase(addr))
             throw std::runtime_error("Unexpected victim or incomplete data");
+        DataStream::ledger().allocate(cache_array_->lookup(addr, false)->owner, event->stream);
         d.upper.erase(addr);
         if (event->getCmd() == Command::PutM) ++d.dirty;
         else ++d.clean;
